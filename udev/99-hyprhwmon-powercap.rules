@@ -1,0 +1,4 @@
+# hyprhwmon: allow unprivileged reads of RAPL energy counters for power monitoring.
+# The kernel ships these root-only as a side-channel precaution; on a single-user
+# desktop, opting in via this rule is the standard approach (powerstat/s-tui do the same).
+SUBSYSTEM=="powercap", ACTION=="add", RUN+="/bin/chmod og+r %S%p/energy_uj"

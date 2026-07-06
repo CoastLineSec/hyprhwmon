@@ -1,0 +1,13 @@
+[Unit]
+Description=hyprhwmon hardware monitoring daemon
+Documentation=https://github.com/CoastLineSec/hyprhwmon
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/hyprhwmon daemon
+Restart=on-failure
+RestartSec=2
+Slice=background.slice
+
+[Install]
+WantedBy=default.target
