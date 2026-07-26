@@ -1,6 +1,9 @@
 package collect
 
 import (
+	"maps"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -27,17 +30,20 @@ type Engine struct {
 	modules    map[string]bool
 	gpuIds     []string
 	intervalMs int
+	procTopN   int
 
 	acquired   int
 	seq        int64
 	tickCount  int64
 	lastSample time.Time
 	lastState  *state.State
+	stateDirty bool
 
 	mountsCache []state.MountInfo
 
-	wake chan struct{}
-	stop chan struct{}
+	wake     chan struct{}
+	stop     chan struct{}
+	stopOnce sync.Once
 
 	// OnState is invoked (outside the engine lock) with each fresh snapshot.
 	OnState func(state.State)
@@ -60,6 +66,7 @@ func NewEngine() *Engine {
 		pwr:        NewPowerCollector(),
 		modules:    map[string]bool{},
 		intervalMs: DefaultIntervalMs,
+		procTopN:   DefaultProcTopN,
 		wake:       make(chan struct{}, 1),
 		stop:       make(chan struct{}),
 	}
@@ -75,15 +82,44 @@ func (e *Engine) poke() {
 // SetDemand replaces the whole demand picture in one call (server recomputes the union
 // across connections on every change).
 func (e *Engine) SetDemand(acquired int, modules []string, gpuIds []string) {
-	e.mu.Lock()
-	e.acquired = acquired
-	e.modules = map[string]bool{}
+	nextModules := make(map[string]bool, len(modules))
 	for _, m := range modules {
-		e.modules[m] = true
+		nextModules[m] = true
 	}
-	e.gpuIds = append([]string(nil), gpuIds...)
+	nextGPUIds := append([]string(nil), gpuIds...)
+
+	e.mu.Lock()
+	changed := e.acquired != acquired ||
+		!maps.Equal(e.modules, nextModules) ||
+		!slices.Equal(e.gpuIds, nextGPUIds)
+	e.acquired = acquired
+	e.modules = nextModules
+	e.gpuIds = nextGPUIds
+	if changed {
+		e.stateDirty = true
+	}
 	e.mu.Unlock()
-	e.poke()
+	if changed {
+		e.poke()
+	}
+}
+
+// SetProcTopN caps the emitted process list (0 = all; server pushes the union's most
+// demanding value — 0 wins, else the max).
+func (e *Engine) SetProcTopN(n int) {
+	if n < 0 {
+		n = 0
+	}
+	e.mu.Lock()
+	changed := e.procTopN != n
+	e.procTopN = n
+	if changed {
+		e.stateDirty = true
+	}
+	e.mu.Unlock()
+	if changed {
+		e.poke()
+	}
 }
 
 func (e *Engine) SetInterval(ms int) int {
@@ -94,9 +130,15 @@ func (e *Engine) SetInterval(ms int) int {
 		ms = MaxIntervalMs
 	}
 	e.mu.Lock()
+	changed := e.intervalMs != ms
 	e.intervalMs = ms
+	if changed {
+		e.stateDirty = true
+	}
 	e.mu.Unlock()
-	e.poke()
+	if changed {
+		e.poke()
+	}
 	return ms
 }
 
@@ -113,7 +155,7 @@ func (e *Engine) Hardware() *state.HardwareInfo {
 // GetState returns the latest snapshot, sampling synchronously if none exists yet.
 func (e *Engine) GetState() state.State {
 	e.mu.Lock()
-	if e.lastState == nil {
+	if e.lastState == nil || e.stateDirty {
 		st := e.sampleLocked()
 		e.mu.Unlock()
 		return st
@@ -123,7 +165,9 @@ func (e *Engine) GetState() state.State {
 	return st
 }
 
-func (e *Engine) Stop() { close(e.stop) }
+func (e *Engine) Stop() {
+	e.stopOnce.Do(func() { close(e.stop) })
+}
 
 // Run is the sampler loop; start it in a goroutine.
 func (e *Engine) Run() {
@@ -183,6 +227,7 @@ func (e *Engine) sampleLocked() state.State {
 	for m := range e.modules {
 		mods = append(mods, m)
 	}
+	sort.Strings(mods)
 
 	st := state.State{
 		Seq:        e.seq,
@@ -220,7 +265,7 @@ func (e *Engine) sampleLocked() state.State {
 		} else if m := SampleMemory(); m != nil {
 			memTotal = m.Total
 		}
-		st.Processes = e.proc.Sample(memTotal)
+		st.Processes = e.proc.Sample(memTotal, e.procTopN)
 	}
 	if e.modules[state.ModGPU] {
 		st.GPUs = e.gpu.SampleTick(e.gpuIds)
@@ -243,6 +288,7 @@ func (e *Engine) sampleLocked() state.State {
 	st.Hardware = e.hardware
 
 	e.lastState = &st
+	e.stateDirty = false
 	return st
 }
 

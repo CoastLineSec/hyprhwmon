@@ -124,19 +124,19 @@ type model struct {
 	cl   *client.Client
 	eng  *collect.Engine
 
-	st       state.State
-	sensors  *state.SensorsReport
-	smart    *state.SmartReport
-	flash    string
+	st      state.State
+	sensors *state.SensorsReport
+	smart   *state.SmartReport
+	flash   string
 
-	cpuHist, memHist       ring
-	netRxHist, netTxHist   ring
-	diskRHist, diskWHist   ring
+	cpuHist, memHist     ring
+	netRxHist, netTxHist ring
+	diskRHist, diskWHist ring
 
 	// processes tab
-	sel      int
-	sortBy   string // cpu | memory | pid | name
-	search   string
+	sel       int
+	sortBy    string // cpu | memory | pid | name
+	search    string
 	searching bool
 }
 
@@ -301,17 +301,11 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "1", "2", "3", "4":
-		m.tab = int(k.String()[0] - '1')
-		if m.tab == 2 {
-			return m, m.fetchSensors
-		}
-		if m.tab == 3 && m.smart == nil {
-			return m, m.fetchSmart
-		}
+		return m, m.selectTab(int(k.String()[0] - '1'))
 	case "tab":
-		m.tab = (m.tab + 1) % 4
+		return m, m.selectTab((m.tab + 1) % 4)
 	case "shift+tab":
-		m.tab = (m.tab + 3) % 4
+		return m, m.selectTab((m.tab + 3) % 4)
 	case "j", "down":
 		m.sel++
 	case "k", "up":
@@ -344,6 +338,12 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 					name = "SIGKILL"
 				}
 				p := procs[m.sel]
+				startedTicks, ok := collect.ProcessStartTicks(p.PID)
+				if !ok || p.StartedTicks == 0 || startedTicks != p.StartedTicks {
+					return m, func() tea.Msg {
+						return flashMsg(fmt.Sprintf("process %d exited or changed", p.PID))
+					}
+				}
 				if err := syscall.Kill(int(p.PID), sig); err != nil {
 					return m, func() tea.Msg { return flashMsg(fmt.Sprintf("kill %d: %v", p.PID, err)) }
 				}
@@ -352,6 +352,17 @@ func (m *model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m *model) selectTab(tab int) tea.Cmd {
+	m.tab = tab
+	if m.tab == 2 {
+		return m.fetchSensors
+	}
+	if m.tab == 3 && m.smart == nil {
+		return m.fetchSmart
+	}
+	return nil
 }
 
 func (m *model) visibleProcs() []state.ProcInfo {
@@ -402,6 +413,9 @@ func (m *model) View() string {
 	footer := m.viewFooter()
 
 	bodyH := m.height - lipgloss.Height(header) - lipgloss.Height(footer)
+	if bodyH < 0 {
+		bodyH = 0
+	}
 	lines := strings.Split(body, "\n")
 	if len(lines) > bodyH {
 		lines = lines[:bodyH]

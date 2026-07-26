@@ -4,7 +4,8 @@
 //	hyprhwmon <module> --json   one-shot standalone sample (no daemon needed)
 //	hyprhwmon version
 //
-// Modules: all, cpu, memory, network, disk, mounts, processes, gpu, sensors, system, hardware.
+// Modules: all, cpu, memory, network, disk, mounts, processes, gpu, power, sensors,
+// smart, system, hardware.
 // Default command (no args) launches the TUI.
 package main
 
@@ -29,7 +30,7 @@ func usage() {
 Usage:
   hyprhwmon                       launch the TUI (uses the daemon when running)
   hyprhwmon daemon [--socket PATH] [--interval MS]
-  hyprhwmon <all|cpu|memory|network|disk|mounts|processes|gpu|system|hardware> [--json] [--sample-ms MS]
+  hyprhwmon <all|cpu|memory|network|disk|mounts|processes|gpu|power|sensors|system|hardware> [--json] [--sample-ms MS]
   hyprhwmon smart [--json] [--refresh]
   hyprhwmon doctor [--apply]
   hyprhwmon version
@@ -103,25 +104,29 @@ func runDaemon(args []string) {
 }
 
 var moduleMap = map[string][]string{
-	"all":      {state.ModCPU, state.ModMemory, state.ModNetwork, state.ModDisk, state.ModDiskMounts, state.ModSystem, state.ModProcesses, state.ModGPU},
-	"cpu":      {state.ModCPU},
-	"memory":   {state.ModMemory},
-	"network":  {state.ModNetwork},
-	"disk":     {state.ModDisk},
-	"mounts":   {state.ModDiskMounts},
-	"system":   {state.ModSystem},
-	"hardware": {},
+	"all":       {state.ModCPU, state.ModMemory, state.ModNetwork, state.ModDisk, state.ModDiskMounts, state.ModSystem, state.ModProcesses, state.ModGPU, state.ModPower},
+	"cpu":       {state.ModCPU},
+	"memory":    {state.ModMemory},
+	"network":   {state.ModNetwork},
+	"disk":      {state.ModDisk},
+	"mounts":    {state.ModDiskMounts},
+	"system":    {state.ModSystem},
+	"hardware":  {},
 	"processes": {state.ModProcesses},
-	"gpu":      {state.ModGPU},
-	"sensors":  {},
-	"smart":    {},
-	"power":    {state.ModPower},
+	"gpu":       {state.ModGPU},
+	"sensors":   {},
+	"smart":     {},
+	"power":     {state.ModPower},
 }
 
 func runOneShot(module string, args []string) {
 	fs := flag.NewFlagSet(module, flag.ExitOnError)
 	jsonOut := fs.Bool("json", false, "JSON output")
 	sampleMs := fs.Int("sample-ms", 500, "delta sampling window in ms")
+	var refresh *bool
+	if module == "smart" {
+		refresh = fs.Bool("refresh", false, "refresh SMART data before reading")
+	}
 	fs.Parse(args)
 
 	if module == "hardware" {
@@ -158,13 +163,7 @@ func runOneShot(module string, args []string) {
 	}
 
 	if module == "smart" {
-		refresh := false
-		for _, a := range args {
-			if a == "--refresh" {
-				refresh = true
-			}
-		}
-		rep := collect.SampleSmart(refresh)
+		rep := collect.SampleSmart(*refresh)
 		printJSONOrText(*jsonOut, rep, func() {
 			for _, d := range rep.Drives {
 				health := "unknown"
@@ -188,6 +187,9 @@ func runOneShot(module string, args []string) {
 				}
 				if d.BadSectors != nil {
 					line += fmt.Sprintf("bad-sectors %d  ", *d.BadSectors)
+				}
+				if d.RefreshError != "" {
+					line += "refresh-error:" + d.RefreshError + "  "
 				}
 				line += "src:" + d.Source
 				fmt.Println(line)

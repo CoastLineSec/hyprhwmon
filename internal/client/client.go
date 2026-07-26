@@ -119,6 +119,12 @@ func (cl *Client) subIDLoad() int64 {
 	return cl.subID
 }
 
+func (cl *Client) removePending(id int64) {
+	cl.mu.Lock()
+	delete(cl.pending, id)
+	cl.mu.Unlock()
+}
+
 // Request performs a synchronous call.
 func (cl *Client) Request(method string, params map[string]interface{}, out interface{}) error {
 	cl.mu.Lock()
@@ -129,8 +135,11 @@ func (cl *Client) Request(method string, params map[string]interface{}, out inte
 	err := cl.enc.Encode(map[string]interface{}{"id": id, "method": method, "params": params})
 	cl.mu.Unlock()
 	if err != nil {
+		cl.removePending(id)
 		return err
 	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	select {
 	case env := <-ch:
 		if env.Error != "" {
@@ -141,8 +150,10 @@ func (cl *Client) Request(method string, params map[string]interface{}, out inte
 		}
 		return nil
 	case <-cl.closed:
+		cl.removePending(id)
 		return errors.New("connection closed")
-	case <-time.After(5 * time.Second):
+	case <-timer.C:
+		cl.removePending(id)
 		return errors.New("request timeout: " + method)
 	}
 }

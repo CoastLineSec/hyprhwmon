@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,12 +19,12 @@ import (
 // If udisksd is missing entirely, drives are listed from /sys/block as "unavailable".
 
 const (
-	udisksBus     = "org.freedesktop.UDisks2"
-	udisksPath    = "/org/freedesktop/UDisks2"
-	ifaceDrive    = "org.freedesktop.UDisks2.Drive"
-	ifaceAta      = "org.freedesktop.UDisks2.Drive.Ata"
-	ifaceNvme     = "org.freedesktop.UDisks2.NVMe.Controller"
-	ifaceBlock    = "org.freedesktop.UDisks2.Block"
+	udisksBus      = "org.freedesktop.UDisks2"
+	udisksPath     = "/org/freedesktop/UDisks2"
+	ifaceDrive     = "org.freedesktop.UDisks2.Drive"
+	ifaceAta       = "org.freedesktop.UDisks2.Drive.Ata"
+	ifaceNvme      = "org.freedesktop.UDisks2.NVMe.Controller"
+	ifaceBlock     = "org.freedesktop.UDisks2.Block"
 	ifacePartition = "org.freedesktop.UDisks2.Partition"
 )
 
@@ -49,6 +50,83 @@ func kelvinToC(k float64) float64 {
 	return k - 273.15
 }
 
+func refreshSmart(conn *dbus.Conn, objs managedObjects) map[dbus.ObjectPath]string {
+	refreshErrors := map[dbus.ObjectPath]string{}
+	for path, ifaces := range objs {
+		if _, ok := ifaces[ifaceNvme]; ok {
+			if err := conn.Object(udisksBus, path).
+				Call(ifaceNvme+".SmartUpdate", 0, map[string]dbus.Variant{}).Err; err != nil {
+				refreshErrors[path] = err.Error()
+			}
+		} else if _, ok := ifaces[ifaceAta]; ok {
+			if err := conn.Object(udisksBus, path).
+				Call(ifaceAta+".SmartUpdate", 0, map[string]dbus.Variant{}).Err; err != nil {
+				refreshErrors[path] = err.Error()
+			}
+		}
+	}
+	return refreshErrors
+}
+
+func applyNvmeSmart(d *state.SmartDrive, nv map[string]dbus.Variant) bool {
+	d.Source = "udisks-basic"
+	updated, ok := prop[uint64](nv, "SmartUpdated")
+	if ok {
+		d.UpdatedUnix = int64(updated)
+	}
+	if !ok || updated == 0 {
+		return false
+	}
+	if t, ok := prop[uint16](nv, "SmartTemperature"); ok {
+		d.TempC = kelvinToC(float64(t))
+	}
+	if h, ok := prop[uint64](nv, "SmartPowerOnHours"); ok {
+		d.PowerOnHours = h
+	}
+	if w, ok := prop[[]string](nv, "SmartCriticalWarning"); ok {
+		d.CriticalWarnings = w
+		healthy := len(w) == 0
+		d.Healthy = &healthy
+	}
+	if s, ok := prop[string](nv, "SmartSelftestStatus"); ok {
+		d.SelftestStatus = s
+	}
+	return true
+}
+
+func applyAtaSmart(d *state.SmartDrive, ata map[string]dbus.Variant) bool {
+	supported, supportedKnown := prop[bool](ata, "SmartSupported")
+	if supportedKnown && !supported {
+		d.Source = "unsupported"
+		return false
+	}
+	d.Source = "udisks-basic"
+	enabled, enabledKnown := prop[bool](ata, "SmartEnabled")
+	updated, updatedKnown := prop[uint64](ata, "SmartUpdated")
+	if updatedKnown {
+		d.UpdatedUnix = int64(updated)
+	}
+	if !supportedKnown || !supported || !enabledKnown || !enabled ||
+		!updatedKnown || updated == 0 {
+		return false
+	}
+	if failing, ok := prop[bool](ata, "SmartFailing"); ok {
+		healthy := !failing
+		d.Healthy = &healthy
+	}
+	if t, ok := prop[float64](ata, "SmartTemperature"); ok {
+		d.TempC = kelvinToC(t)
+	}
+	if s, ok := prop[uint64](ata, "SmartPowerOnSeconds"); ok {
+		d.PowerOnHours = s / 3600
+	}
+	if b, ok := prop[int64](ata, "SmartNumBadSectors"); ok && b >= 0 {
+		d.BadSectors = &b
+	}
+	d.SelftestStatus, _ = prop[string](ata, "SmartSelftestStatus")
+	return true
+}
+
 func SampleSmart(refresh bool) *state.SmartReport {
 	conn, err := dbus.SystemBus()
 	if err != nil {
@@ -59,6 +137,25 @@ func SampleSmart(refresh bool) *state.SmartReport {
 	om := conn.Object(udisksBus, udisksPath)
 	if err := om.Call("org.freedesktop.DBus.ObjectManager.GetManagedObjects", 0).Store(&objs); err != nil {
 		return smartUnavailable()
+	}
+
+	refreshErrors := map[dbus.ObjectPath]string{}
+	if refresh {
+		refreshErrors = refreshSmart(conn, objs)
+		var refreshed managedObjects
+		if err := om.Call("org.freedesktop.DBus.ObjectManager.GetManagedObjects", 0).
+			Store(&refreshed); err != nil {
+			for path, ifaces := range objs {
+				if _, ata := ifaces[ifaceAta]; ata {
+					refreshErrors[path] = fmt.Sprintf("reload SMART properties: %v", err)
+				}
+				if _, nvme := ifaces[ifaceNvme]; nvme {
+					refreshErrors[path] = fmt.Sprintf("reload SMART properties: %v", err)
+				}
+			}
+		} else {
+			objs = refreshed
+		}
 	}
 
 	// map drive object path → block device name (whole-disk block only)
@@ -97,105 +194,61 @@ func SampleSmart(refresh bool) *state.SmartReport {
 		id, _ := prop[string](dp, "Id")
 
 		d := state.SmartDrive{
-			ID:         id,
-			Device:     devByDrive[path],
-			Model:      model,
-			SizeBytes:  size,
-			Bus:        bus,
-			Rotational: rot,
-			Removable:  removable,
-			Source:     "unsupported",
+			ID:           id,
+			Device:       devByDrive[path],
+			Model:        model,
+			SizeBytes:    size,
+			Bus:          bus,
+			Rotational:   rot,
+			Removable:    removable,
+			RefreshError: refreshErrors[path],
+			Source:       "unsupported",
 		}
 
 		if nv, ok := ifaces[ifaceNvme]; ok {
-			d.Source = "udisks-basic"
-			if refresh {
-				_ = conn.Object(udisksBus, path).Call(ifaceNvme+".SmartUpdate", 0, map[string]dbus.Variant{}).Err
-			}
-			if t, ok := prop[uint16](nv, "SmartTemperature"); ok {
-				d.TempC = kelvinToC(float64(t))
-			}
-			if h, ok := prop[uint64](nv, "SmartPowerOnHours"); ok {
-				d.PowerOnHours = h
-			}
-			if w, ok := prop[[]string](nv, "SmartCriticalWarning"); ok {
-				d.CriticalWarnings = w
-				healthy := len(w) == 0
-				d.Healthy = &healthy
-			}
-			if s, ok := prop[string](nv, "SmartSelftestStatus"); ok {
-				d.SelftestStatus = s
-			}
-			if u, ok := prop[uint64](nv, "SmartUpdated"); ok {
-				d.UpdatedUnix = int64(u)
-			}
-			// attributes (may need polkit allow_active; degrade quietly)
-			var attrs map[string]dbus.Variant
-			call := conn.Object(udisksBus, path).Call(ifaceNvme+".SmartGetAttributes", 0, map[string]dbus.Variant{})
-			if call.Err == nil && call.Store(&attrs) == nil {
-				if v, ok := attrs["percent_used"]; ok {
-					switch n := v.Value().(type) {
-					case uint8:
-						f := float64(n)
-						d.WearPercent = &f
-					case int32:
-						f := float64(n)
-						d.WearPercent = &f
-					case uint64:
-						f := float64(n)
-						d.WearPercent = &f
+			if applyNvmeSmart(&d, nv) {
+				// attributes (may need polkit allow_active; degrade quietly)
+				var attrs map[string]dbus.Variant
+				call := conn.Object(udisksBus, path).
+					Call(ifaceNvme+".SmartGetAttributes", 0, map[string]dbus.Variant{})
+				if call.Err == nil && call.Store(&attrs) == nil {
+					if v, ok := attrs["percent_used"]; ok {
+						switch n := v.Value().(type) {
+						case uint8:
+							f := float64(n)
+							d.WearPercent = &f
+						case int32:
+							f := float64(n)
+							d.WearPercent = &f
+						case uint64:
+							f := float64(n)
+							d.WearPercent = &f
+						}
 					}
+					d.Source = "udisks"
 				}
-				d.Source = "udisks"
 			}
 		} else if ata, ok := ifaces[ifaceAta]; ok {
-			d.Source = "udisks-basic"
-			if refresh {
-				_ = conn.Object(udisksBus, path).Call(ifaceAta+".SmartUpdate", 0, map[string]dbus.Variant{}).Err
-			}
-			if f, ok := prop[bool](ata, "SmartFailing"); ok {
-				healthy := !f
-				d.Healthy = &healthy
-			}
-			if t, ok := prop[float64](ata, "SmartTemperature"); ok {
-				d.TempC = kelvinToC(t)
-			}
-			if s, ok := prop[uint64](ata, "SmartPowerOnSeconds"); ok {
-				d.PowerOnHours = s / 3600
-			}
-			if b, ok := prop[int64](ata, "SmartNumBadSectors"); ok {
-				d.BadSectors = &b
-			}
-			if u, ok := prop[uint64](ata, "SmartUpdated"); ok {
-				d.UpdatedUnix = int64(u)
-			}
-			d.SelftestStatus, _ = prop[string](ata, "SmartSelftestStatus")
-			// full attribute table (id 5 = reallocated sectors) — optional enrichment
-			type ataAttr struct {
-				ID      uint8
-				Name    string
-				Flags   uint16
-				Value   int32
-				Worst   int32
-				Thresh  int32
-				Pretty  int64
-				PrettyU int32
-				Expansion map[string]dbus.Variant
-			}
-			var attrs [][]interface{}
-			call := conn.Object(udisksBus, path).Call(ifaceAta+".SmartGetAttributes", 0, map[string]dbus.Variant{})
-			if call.Err == nil && call.Store(&attrs) == nil {
-				for _, a := range attrs {
-					if len(a) < 7 {
-						continue
-					}
-					if id, ok := a[0].(uint8); ok && id == 5 {
-						if pretty, ok := a[6].(int64); ok && d.BadSectors == nil {
+			if applyAtaSmart(&d, ata) {
+				// full attribute table (id 5 = reallocated sectors) — optional enrichment
+				var attrs [][]interface{}
+				call := conn.Object(udisksBus, path).
+					Call(ifaceAta+".SmartGetAttributes", 0, map[string]dbus.Variant{})
+				if call.Err == nil && call.Store(&attrs) == nil {
+					for _, a := range attrs {
+						if len(a) < 8 {
+							continue
+						}
+						id, idOK := a[0].(uint8)
+						pretty, prettyOK := a[6].(int64)
+						unit, unitOK := a[7].(int32)
+						if idOK && id == 5 && prettyOK && pretty >= 0 &&
+							unitOK && unit == 3 && d.BadSectors == nil {
 							d.BadSectors = &pretty
 						}
 					}
+					d.Source = "udisks"
 				}
-				d.Source = "udisks"
 			}
 		}
 

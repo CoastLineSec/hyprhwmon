@@ -19,9 +19,9 @@ var AllModules = []string{ModCPU, ModMemory, ModNetwork, ModDisk, ModDiskMounts,
 
 // State is one sampled snapshot. Modules absent from the active set are nil/omitted.
 type State struct {
-	Seq        int64  `json:"seq"`
-	TsMs       int64  `json:"tsMs"`
-	IntervalMs int    `json:"intervalMs"`
+	Seq        int64    `json:"seq"`
+	TsMs       int64    `json:"tsMs"`
+	IntervalMs int      `json:"intervalMs"`
 	Modules    []string `json:"modules"`
 
 	CPU        *CPUInfo      `json:"cpu,omitempty"`
@@ -94,7 +94,7 @@ type MountInfo struct {
 	Mount      string `json:"mount"`
 	Mountpoint string `json:"mountpoint"` // == Mount
 	FSType     string `json:"fstype"`
-	Size       string `json:"size"`    // humanized, 1024-base, e.g. "1.8T"
+	Size       string `json:"size"` // humanized, 1024-base, e.g. "1.8T"
 	Used       string `json:"used"`
 	Avail      string `json:"avail"`
 	Percent    string `json:"percent"` // "43%"
@@ -117,10 +117,14 @@ type ProcInfo struct {
 	Command       string  `json:"command"`
 	FullCommand   string  `json:"fullCommand"`
 	Username      string  `json:"username"`
+	State         string  `json:"state,omitempty"`        // R/S/D/Z/T/… from /proc/[pid]/stat
+	Threads       int32   `json:"threads,omitempty"`      // num_threads
+	StartedUnix   int64   `json:"startedUnix,omitempty"`  // boot time + starttime/CLK_TCK
+	StartedTicks  uint64  `json:"startedTicks,omitempty"` // exact /proc starttime identity
 }
 
 type SystemInfo struct {
-	LoadAvg   string `json:"loadavg"`  // "0.52 0.48 0.46"
+	LoadAvg   string `json:"loadavg"` // "0.52 0.48 0.46"
 	Processes int    `json:"processes"`
 	Threads   int    `json:"threads"`
 	BootTime  string `json:"boottime"` // "2006-01-02 15:04:05" local time
@@ -143,14 +147,14 @@ type HardwareInfo struct {
 }
 
 type GPUInfo struct {
-	Index       int    `json:"index"`
-	Card        string `json:"card"`   // "card0"
-	PciBus      string `json:"pciBus"` // "0000:03:00.0"
-	PciID       string `json:"pciId"`  // "10de:2203"
-	Vendor      string `json:"vendor"`
-	Driver      string `json:"driver"`
-	DisplayName string `json:"displayName"`
-	FullName    string `json:"fullName"`
+	Index       int     `json:"index"`
+	Card        string  `json:"card"`   // "card0"
+	PciBus      string  `json:"pciBus"` // "0000:03:00.0"
+	PciID       string  `json:"pciId"`  // "10de:2203"
+	Vendor      string  `json:"vendor"`
+	Driver      string  `json:"driver"`
+	DisplayName string  `json:"displayName"`
+	FullName    string  `json:"fullName"`
 	Temperature float64 `json:"temperature"` // 0 when not watched
 
 	HotspotTemp  *float64 `json:"hotspotTemp,omitempty"`
@@ -194,7 +198,7 @@ type SensorChip struct {
 	Name     string          `json:"name"`  // "xe"
 	Temps    []SensorChannel `json:"temps,omitempty"`
 	Fans     []SensorChannel `json:"fans,omitempty"`
-	Power    []SensorChannel `json:"power,omitempty"` // watts
+	Power    []SensorChannel `json:"power,omitempty"`    // watts
 	Voltages []SensorChannel `json:"voltages,omitempty"` // mV
 	Energy   []SensorChannel `json:"energy,omitempty"`   // µJ counters
 }
@@ -220,6 +224,7 @@ type SmartDrive struct {
 	CriticalWarnings []string `json:"criticalWarnings,omitempty"`
 	SelftestStatus   string   `json:"selftestStatus,omitempty"`
 	UpdatedUnix      int64    `json:"updatedUnix,omitempty"`
+	RefreshError     string   `json:"refreshError,omitempty"`
 	Source           string   `json:"source"` // udisks | udisks-basic | unsupported | unavailable
 }
 

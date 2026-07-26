@@ -34,6 +34,17 @@ func dmi(field string) string {
 	return strings.TrimSpace(string(b))
 }
 
+func powercapRuleApplied() bool {
+	paths, _ := filepath.Glob("/sys/class/powercap/*/energy_uj")
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err == nil && info.Mode().Perm()&0o044 == 0o044 {
+			return true
+		}
+	}
+	return false
+}
+
 const powercapRule = `# hyprhwmon: allow unprivileged reads of RAPL energy counters for power monitoring.
 SUBSYSTEM=="powercap", ACTION=="add", RUN+="/bin/chmod og+r %S%p/energy_uj"
 `
@@ -151,9 +162,15 @@ func runDoctor(apply bool) {
 	if needUdevRule {
 		if err := os.WriteFile("/etc/udev/rules.d/99-hyprhwmon-powercap.rules", []byte(powercapRule), 0o644); err != nil {
 			fmt.Println("  ✗ udev rule install failed:", err)
+		} else if err := exec.Command("udevadm", "control", "--reload").Run(); err != nil {
+			fmt.Println("  ✗ udev rule reload failed:", err)
+		} else if err := exec.Command(
+			"udevadm", "trigger", "--action=add", "--settle", "-s", "powercap",
+		).Run(); err != nil {
+			fmt.Println("  ✗ powercap trigger failed:", err)
+		} else if !powercapRuleApplied() {
+			fmt.Println("  ✗ udev rule ran, but RAPL counter permissions did not change")
 		} else {
-			exec.Command("udevadm", "control", "--reload").Run()
-			exec.Command("udevadm", "trigger", "-s", "powercap").Run()
 			fmt.Println("  ✓ udev rule installed — RAPL power counters unlocked")
 		}
 	}

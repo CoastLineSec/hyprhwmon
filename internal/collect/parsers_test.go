@@ -3,6 +3,7 @@ package collect
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseProcStat(t *testing.T) {
@@ -102,11 +103,12 @@ func TestParseMounts(t *testing.T) {
 proc /proc proc rw 0 0
 tmpfs /tmp tmpfs rw 0 0
 /dev/sda1 /mnt/data\040drive ext4 rw 0 0
+/dev/sdb1 /mnt/tab\011and\134slash ext4 rw 0 0
 overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0
 `
 	got := parseMounts(strings.NewReader(in))
-	if len(got) != 2 {
-		t.Fatalf("want 2 mounts (dedupe + virtual filtered), got %+v", got)
+	if len(got) != 3 {
+		t.Fatalf("want 3 mounts (dedupe + virtual filtered), got %+v", got)
 	}
 	if got[0].mount != "/" {
 		t.Errorf("first mount should be / (dedupe first-wins), got %s", got[0].mount)
@@ -114,15 +116,33 @@ overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0
 	if got[1].mount != "/mnt/data drive" {
 		t.Errorf("octal space unescape failed: %q", got[1].mount)
 	}
+	if got[2].mount != "/mnt/tab\tand\\slash" {
+		t.Errorf("mount escape decoding failed: %q", got[2].mount)
+	}
+}
+
+func TestStatfsConcurrencyIsBounded(t *testing.T) {
+	for range maxBlockedStatfs {
+		statfsSlots <- struct{}{}
+	}
+	defer func() {
+		for range maxBlockedStatfs {
+			<-statfsSlots
+		}
+	}()
+
+	if _, ok := statfsWithTimeout("/", time.Second); ok {
+		t.Fatal("statfs should be skipped when all bounded worker slots are occupied")
+	}
 }
 
 func TestHumanBytes(t *testing.T) {
 	cases := map[uint64]string{
-		512:                "512B",
-		1024:               "1.0K",
-		1536:               "1.5K",
-		1048576:            "1.0M",
-		1979120929341:      "1.8T",
+		512:           "512B",
+		1024:          "1.0K",
+		1536:          "1.5K",
+		1048576:       "1.0M",
+		1979120929341: "1.8T",
 	}
 	for in, want := range cases {
 		if got := HumanBytes(in); got != want {
@@ -158,6 +178,12 @@ func TestParseStatLine(t *testing.T) {
 	}
 	if sf.starttime != 987654 {
 		t.Errorf("starttime wrong: %d", sf.starttime)
+	}
+	if sf.state != "S" {
+		t.Errorf("state wrong: %q", sf.state)
+	}
+	if sf.threads != 4 {
+		t.Errorf("threads wrong: %d", sf.threads)
 	}
 }
 

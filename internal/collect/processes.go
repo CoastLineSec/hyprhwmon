@@ -22,7 +22,9 @@ import (
 // that cost; the rest report RSS.
 
 const (
-	procTopN        = 100
+	// DefaultProcTopN caps the emitted process list when no client asks for more
+	// (setProcTopN; 0 = all).
+	DefaultProcTopN = 100
 	pssCandidates   = 150
 	fullCmdMax      = 512
 )
@@ -40,10 +42,12 @@ type ProcCollector struct {
 	prev   map[procKey]procPrev
 	prevAt time.Time
 
-	clkTck   float64
-	pageKB   uint64
-	users    map[uint32]string
-	nCPU     int
+	clkTck  float64
+	pageKB  uint64
+	users   map[uint32]string
+	usersMu sync.Mutex
+	nCPU    int
+	btime   int64
 }
 
 func NewProcCollector() *ProcCollector {
@@ -52,7 +56,30 @@ func NewProcCollector() *ProcCollector {
 		pageKB: uint64(os.Getpagesize() / 1024),
 		users:  map[uint32]string{},
 		nCPU:   runtime.NumCPU(),
+		btime:  readBtime(),
 	}
+}
+
+// readBtime pulls the boot timestamp from /proc/stat (constant for the machine's uptime).
+func readBtime() int64 {
+	b, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0
+	}
+	s := string(b)
+	i := strings.Index(s, "btime ")
+	if i < 0 {
+		return 0
+	}
+	f := strings.Fields(s[i+6:])
+	if len(f) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseInt(f[0], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
 }
 
 func (p *ProcCollector) Reset() { p.prev = nil }
@@ -76,8 +103,10 @@ func readClkTck() float64 {
 // statFields holds the fields parsed from /proc/[pid]/stat.
 type statFields struct {
 	comm      string
+	state     string
 	ppid      int32
 	ticks     uint64 // utime + stime
+	threads   int32
 	starttime uint64
 }
 
@@ -92,10 +121,12 @@ func parseStatLine(line string) (statFields, bool) {
 	out.comm = line[open+1 : close]
 	rest := strings.Fields(line[close+1:])
 	// rest[0] = state (field 3); ppid = field 4 → rest[1]; utime = field 14 → rest[11];
-	// stime = field 15 → rest[12]; starttime = field 22 → rest[19]
+	// stime = field 15 → rest[12]; num_threads = field 20 → rest[17];
+	// starttime = field 22 → rest[19]
 	if len(rest) < 20 {
 		return out, false
 	}
+	out.state = rest[0]
 	ppid, err := strconv.ParseInt(rest[1], 10, 32)
 	if err != nil {
 		return out, false
@@ -106,6 +137,9 @@ func parseStatLine(line string) (statFields, bool) {
 	start, err3 := strconv.ParseUint(rest[19], 10, 64)
 	if err1 != nil || err2 != nil || err3 != nil {
 		return out, false
+	}
+	if th, err := strconv.ParseInt(rest[17], 10, 32); err == nil {
+		out.threads = int32(th)
 	}
 	out.ticks = ut + st
 	out.starttime = start
@@ -131,15 +165,39 @@ func (p *ProcCollector) username(pid string) string {
 		return ""
 	}
 	uid := uint32(uid64)
+	p.usersMu.Lock()
 	if name, ok := p.users[uid]; ok {
+		p.usersMu.Unlock()
 		return name
 	}
+	p.usersMu.Unlock()
+
 	name := strconv.FormatUint(uint64(uid), 10)
 	if u, err := user.LookupId(name); err == nil {
 		name = u.Username
 	}
+	p.usersMu.Lock()
+	if cached, ok := p.users[uid]; ok {
+		p.usersMu.Unlock()
+		return cached
+	}
 	p.users[uid] = name
+	p.usersMu.Unlock()
 	return name
+}
+
+// ProcessStartTicks returns the kernel start-time identity for pid. Unlike a rounded
+// wall-clock timestamp, this value can be compared exactly before signaling a process.
+func ProcessStartTicks(pid int32) (uint64, bool) {
+	b, err := os.ReadFile("/proc/" + strconv.FormatInt(int64(pid), 10) + "/stat")
+	if err != nil {
+		return 0, false
+	}
+	sf, ok := parseStatLine(string(b))
+	if !ok {
+		return 0, false
+	}
+	return sf.starttime, true
 }
 
 func readPss(pid string) (uint64, bool) {
@@ -163,7 +221,8 @@ func readPss(pid string) (uint64, bool) {
 	return v, true
 }
 
-func (p *ProcCollector) Sample(memTotalKB uint64) []state.ProcInfo {
+// Sample collects the process table. topN caps the emitted list (0 = all).
+func (p *ProcCollector) Sample(memTotalKB uint64, topN int) []state.ProcInfo {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
@@ -219,11 +278,17 @@ func (p *ProcCollector) Sample(memTotalKB uint64) []state.ProcInfo {
 		}
 
 		pi := state.ProcInfo{
-			PID:     key.pid,
-			PPID:    sf.ppid,
-			CPU:     cpu,
-			Command: sf.comm,
-			RSSKB:   rssKB,
+			PID:          key.pid,
+			PPID:         sf.ppid,
+			CPU:          cpu,
+			Command:      sf.comm,
+			RSSKB:        rssKB,
+			State:        sf.state,
+			Threads:      sf.threads,
+			StartedTicks: sf.starttime,
+		}
+		if p.btime > 0 && p.clkTck > 0 {
+			pi.StartedUnix = p.btime + int64(float64(sf.starttime)/p.clkTck)
 		}
 		procs = append(procs, pi)
 	}
@@ -297,15 +362,15 @@ func (p *ProcCollector) Sample(memTotalKB uint64) []state.ProcInfo {
 		}
 	}
 
-	// top-100 by CPU (tiebreak: memory)
+	// sorted by CPU (tiebreak: memory), capped at topN (0 = all)
 	sort.Slice(procs, func(a, b int) bool {
 		if procs[a].CPU != procs[b].CPU {
 			return procs[a].CPU > procs[b].CPU
 		}
 		return procs[a].MemoryKB > procs[b].MemoryKB
 	})
-	if len(procs) > procTopN {
-		procs = procs[:procTopN]
+	if topN > 0 && len(procs) > topN {
+		procs = procs[:topN]
 	}
 	return procs
 }

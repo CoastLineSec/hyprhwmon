@@ -15,6 +15,10 @@ import (
 
 var cardRe = regexp.MustCompile(`^card[0-9]+$`)
 
+// AllGPUDevices is an internal demand token used when every detected GPU should have
+// dynamic metrics collected. PCI IDs remain the normal client-facing watch identifiers.
+const AllGPUDevices = "*"
+
 type gpuDevice struct {
 	Card   string // "card0"
 	Dir    string // /sys/class/drm/card0/device
@@ -56,9 +60,15 @@ func vendorName(id string) string {
 
 func (g *GPUCollector) enumerate() {
 	// carry per-device delta state (Δenergy baselines) across re-enumeration
-	prevIntel := map[string]*intelGPUState{}
+	type previousDevice struct {
+		intel          *intelGPUState
+		name, fullName string
+	}
+	previous := map[string]previousDevice{}
 	for _, d := range g.devices {
-		prevIntel[d.PciBus] = d.intel
+		previous[d.PciBus] = previousDevice{
+			intel: d.intel, name: d.name, fullName: d.fullName,
+		}
 	}
 	g.devices = nil
 	entries, err := os.ReadDir("/sys/class/drm")
@@ -87,18 +97,21 @@ func (g *GPUCollector) enumerate() {
 			driver = filepath.Base(target)
 		}
 
-		ist := prevIntel[pciBus]
+		prev := previous[pciBus]
+		ist := prev.intel
 		if ist == nil {
 			ist = &intelGPUState{}
 		}
 		g.devices = append(g.devices, &gpuDevice{
-			Card:   e.Name(),
-			Dir:    devDir,
-			PciBus: pciBus,
-			PciID:  ven + ":" + dev,
-			Vendor: vendorName(ven),
-			Driver: driver,
-			intel:  ist,
+			Card:     e.Name(),
+			Dir:      devDir,
+			PciBus:   pciBus,
+			PciID:    ven + ":" + dev,
+			Vendor:   vendorName(ven),
+			Driver:   driver,
+			name:     prev.name,
+			fullName: prev.fullName,
+			intel:    ist,
 		})
 	}
 }
@@ -154,6 +167,12 @@ func normBus(bus string) string {
 
 // SampleTick fills metadata for all GPUs and extras only for watched pciIds.
 func (g *GPUCollector) SampleTick(watched []string) []state.GPUInfo {
+	for _, id := range watched {
+		if id == AllGPUDevices {
+			g.enumerate()
+			return g.collect(nil, true)
+		}
+	}
 	return g.collect(watched, false)
 }
 

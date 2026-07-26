@@ -41,7 +41,7 @@ install: build
 install-udev:
 	install -Dm644 udev/99-hyprhwmon-powercap.rules /etc/udev/rules.d/99-hyprhwmon-powercap.rules
 	udevadm control --reload
-	udevadm trigger -s powercap
+	udevadm trigger --action=add --settle -s powercap
 	@echo "RAPL power counters unlocked"
 
 clean:

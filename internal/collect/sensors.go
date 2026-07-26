@@ -47,13 +47,13 @@ func SampleSensors() *state.SensorsReport {
 	rep := &state.SensorsReport{}
 	for _, chip := range hwmonChips() {
 		sc := state.SensorChip{
-			Hwmon: filepath.Base(chip.Dir),
-			Name:  chip.Name,
-			Temps:    collectChannels(chip.Dir, "temp", 1000),  // m°C → °C
-			Fans:     collectChannels(chip.Dir, "fan", 1),      // RPM
-			Power:    collectChannels(chip.Dir, "power", 1e6),  // µW → W
-			Voltages: collectChannels(chip.Dir, "in", 1),       // mV
-			Energy:   collectChannels(chip.Dir, "energy", 1),   // µJ counters
+			Hwmon:    filepath.Base(chip.Dir),
+			Name:     chip.Name,
+			Temps:    collectChannels(chip.Dir, "temp", 1000), // m°C → °C
+			Fans:     collectChannels(chip.Dir, "fan", 1),     // RPM
+			Power:    collectChannels(chip.Dir, "power", 1e6), // µW → W
+			Voltages: collectChannels(chip.Dir, "in", 1),      // mV
+			Energy:   collectChannels(chip.Dir, "energy", 1),  // µJ counters
 		}
 		if len(sc.Temps)+len(sc.Fans)+len(sc.Power)+len(sc.Voltages)+len(sc.Energy) == 0 {
 			continue

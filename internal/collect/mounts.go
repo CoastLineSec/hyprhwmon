@@ -27,6 +27,17 @@ var virtualFSTypes = map[string]bool{
 
 var skipMountPrefixes = []string{"/proc", "/sys", "/dev", "/run/credentials", "/var/lib/docker"}
 
+var mountUnescaper = strings.NewReplacer(
+	`\040`, " ",
+	`\011`, "\t",
+	`\012`, "\n",
+	`\134`, `\`,
+)
+
+const maxBlockedStatfs = 4
+
+var statfsSlots = make(chan struct{}, maxBlockedStatfs)
+
 type mountEntry struct {
 	device, mount, fstype string
 }
@@ -59,8 +70,8 @@ func parseMounts(r io.Reader) []mountEntry {
 			continue
 		}
 		seenDev[dev] = true
-		// unescape the octal encodings mounts uses for spaces
-		mnt = strings.ReplaceAll(mnt, `\040`, " ")
+		dev = mountUnescaper.Replace(dev)
+		mnt = mountUnescaper.Replace(mnt)
 		out = append(out, mountEntry{device: dev, mount: mnt, fstype: fstype})
 	}
 	return out
@@ -71,16 +82,24 @@ func statfsWithTimeout(path string, timeout time.Duration) (syscall.Statfs_t, bo
 		st syscall.Statfs_t
 		ok bool
 	}
+	select {
+	case statfsSlots <- struct{}{}:
+	default:
+		return syscall.Statfs_t{}, false
+	}
 	ch := make(chan res, 1)
 	go func() {
+		defer func() { <-statfsSlots }()
 		var st syscall.Statfs_t
 		err := syscall.Statfs(path, &st)
 		ch <- res{st: st, ok: err == nil}
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case r := <-ch:
 		return r.st, r.ok
-	case <-time.After(timeout):
+	case <-timer.C:
 		return syscall.Statfs_t{}, false
 	}
 }

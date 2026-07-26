@@ -19,10 +19,10 @@ type cpuTimes struct {
 }
 
 type CPUCollector struct {
-	prev     map[string]cpuTimes // "cpu", "cpu0", ...
-	model    string
+	prev      map[string]cpuTimes // "cpu", "cpu0", ...
+	model     string
 	freqPaths []string
-	temp     cpuTempSource
+	temp      cpuTempSource
 }
 
 func NewCPUCollector() *CPUCollector { return &CPUCollector{} }
