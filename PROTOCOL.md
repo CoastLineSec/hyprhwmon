@@ -7,7 +7,7 @@ Transport: unix socket at `$XDG_RUNTIME_DIR/hyprhwmon.sock`, newline-delimited J
 On connect the server sends one line:
 
 ```json
-{"hyprhwmon":{"version":"0.1.0","protocol":2,"capabilities":["cpu","memory","network","disk","diskmounts","processes","system","hardware","gpu","power","sensors","smart","subscribe","proctopn","logging"]}}
+{"hyprhwmon":{"version":"0.2.0","protocol":2,"capabilities":["cpu","memory","network","disk","diskmounts","processes","system","hardware","gpu","power","sensors","smart","subscribe","proctopn","logging"]}}
 ```
 
 ## Requests

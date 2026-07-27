@@ -24,7 +24,7 @@ import (
 
 const ProtocolVersion = 2
 
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 // Capabilities lists what this build implements (grows in P2/P4).
 var Capabilities = []string{
